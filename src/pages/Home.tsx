@@ -29,7 +29,7 @@ interface PatchesApiResponse {
 
 const REPLAYS_PER_PAGE = 6
 const YOUTUBE_CHANNEL = 'https://www.youtube.com/@windrundota'
-const YOUTUBE_PLAYLIST = 'PLWh0jvx55oPw'
+const YOUTUBE_PLAYLIST = 'PLNDRGfhzbmQo'
 
 interface RecommendedMatch {
   matchId: number

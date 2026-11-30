@@ -18,6 +18,14 @@
   --color-accent-dim: #1a9a8a;
   --color-accent2: #d4c9a0;
 
+  /* Draft pick classes, best -> blunder. One ramp everywhere a class is shown. */
+  --pc-best: #35b09a;
+  --pc-exc: #6fb85f;
+  --pc-good: #9cb95c;
+  --pc-inac: #d9b443;
+  --pc-mist: #dd8a3c;
+  --pc-blun: #d4625a;
+
   /* Semantic - vibrant colors */
   --color-positive: #22c55e;
   --color-negative: #ef4444;

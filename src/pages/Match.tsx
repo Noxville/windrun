@@ -36,8 +36,60 @@ interface PickData {
   pickOrder: number
 }
 
+type PickClass = 'BEST' | 'EXC' | 'GOOD' | 'INAC' | 'MIST' | 'BLUN'
+
+const PICK_CLASSES: PickClass[] = ['BEST', 'EXC', 'GOOD', 'INAC', 'MIST', 'BLUN']
+
+interface DraftEvalPick {
+  pick: number
+  slot: number
+  steamId: number
+  abilityId: number
+  loss: number
+  pickClass: PickClass
+  win: number
+}
+
+interface DraftEvalPlayer {
+  steamId: number
+  faction: 'RADIANT' | 'DIRE'
+  slot: number
+  rank: number
+  teamRank: number
+  accuracy: number
+  avgLoss: number
+  relLoss: number
+  totalLoss: number
+  kitStrength: number
+  worstPick: number
+  worstLoss: number
+  best: number
+  exc: number
+  good: number
+  inac: number
+  mist: number
+  blun: number
+}
+
+interface DraftEval {
+  model: string
+  evaluatedAt: string
+  lobbyRating: number
+  winStart: number
+  win: number
+  swing: number
+  radiantLoss: number
+  direLoss: number
+  radiantAccuracy: number
+  direAccuracy: number
+  winLine: number[]
+  picks: DraftEvalPick[]
+  players: DraftEvalPlayer[]
+}
+
 interface MatchApiResponse {
   data: {
+    draftEval?: DraftEval | null
     matchId: number
     gameStart: string
     duration: number
@@ -126,6 +178,30 @@ function useWiderViewport() {
   }, [])
 }
 
+// Loss is a win-probability delta, so x100 reads as percentage points.
+// The engine emits -0.0 for a perfect pick; Math.abs keeps the minus sign out.
+function formatLoss(loss: number): string {
+  const pts = loss * 100
+  return (Math.abs(pts) < 0.05 ? 0 : pts).toFixed(1)
+}
+
+// Even slots are Radiant, odd are Dire; picks carry only the slot
+function draftEvalFaction(pick: DraftEvalPick): 'RADIANT' | 'DIRE' {
+  return pick.slot % 2 === 0 ? 'RADIANT' : 'DIRE'
+}
+
+// Get ability type (spell, ultimate, hero)
+function getAbilityType(id: number): 'spell' | 'ultimate' | 'hero' {
+  if (id < 0) return 'hero'
+  return getAbilityById(id)?.isUltimate ? 'ultimate' : 'spell'
+}
+
+// Hero bodies arrive as negative valve ids
+function abilityOrHeroName(abilityId: number): string {
+  if (abilityId < 0) return getHeroById(Math.abs(abilityId))?.englishName ?? '—'
+  return getAbilityById(abilityId)?.englishName ?? '—'
+}
+
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60)
   const secs = seconds % 60
@@ -208,9 +284,16 @@ function fixHeroSwaps(radiant: PlayerData[], dire: PlayerData[]): { radiant: Pla
 }
 
 // Calculate log-weighted ability synergy
+interface AbilityPairStat {
+  a: number
+  b: number
+  winrate: number
+  numPicks: number
+}
+
 function calculateAbilitySynergy(
   abilities: number[],
-  pairsMap: Map<string, { winrate: number; numPicks: number }>,
+  pairsMap: Map<string, AbilityPairStat>,
   abilityWinrates: Map<number, number>
 ): number | null {
   let totalWeight = 0
@@ -282,7 +365,7 @@ interface PlayerCardProps {
   side: 'radiant' | 'dire'
   pickOrderMap: Map<number, number>
   abilityWinrates: Map<number, number>
-  abilityPairs: Map<string, { winrate: number; numPicks: number }>
+  abilityPairs: Map<string, AbilityPairStat>
   patch?: string
   simple?: boolean
 }
@@ -719,12 +802,11 @@ export function MatchPage() {
   }, [abilitiesResponse])
 
   const abilityPairs = useMemo(() => {
-    const map = new Map<string, { winrate: number; numPicks: number }>()
+    const map = new Map<string, AbilityPairStat>()
     pairsResponse?.data?.abilityPairs?.forEach(pair => {
-      const key = pair.abilityIdOne < pair.abilityIdTwo
-        ? `${pair.abilityIdOne}-${pair.abilityIdTwo}`
-        : `${pair.abilityIdTwo}-${pair.abilityIdOne}`
-      map.set(key, { winrate: pair.winrate, numPicks: pair.numPicks })
+      const a = Math.min(pair.abilityIdOne, pair.abilityIdTwo)
+      const b = Math.max(pair.abilityIdOne, pair.abilityIdTwo)
+      map.set(`${a}-${b}`, { a, b, winrate: pair.winrate, numPicks: pair.numPicks })
     })
     return map
   }, [pairsResponse])
@@ -1048,6 +1130,7 @@ export function MatchPage() {
             abilityWinrates={abilityWinrates}
             abilityShifts={abilityShifts}
             abilityAghs={abilityAghs}
+            draftEval={matchData.draftEval}
           />
         </>
       ) : (
@@ -1096,6 +1179,7 @@ export function MatchPage() {
             abilityWinrates={abilityWinrates}
             abilityShifts={abilityShifts}
             abilityAghs={abilityAghs}
+            draftEval={matchData.draftEval}
             simple
           />
         </>
@@ -1110,7 +1194,7 @@ interface DraftReplayProps {
   ignoredSpells: Array<{ abilityId: number }>
   radiantPlayers: PlayerData[]
   direPlayers: PlayerData[]
-  abilityPairs: Map<string, { winrate: number; numPicks: number }>
+  abilityPairs: Map<string, AbilityPairStat>
   abilityWinrates: Map<number, number>
   abilityShifts: Map<number, {
     killsShift: number
@@ -1122,12 +1206,46 @@ interface DraftReplayProps {
     healingShift: number
   }>
   abilityAghs: Map<number, { scepterPickRate: number; shardPickRate: number }>
+  draftEval?: DraftEval | null
   simple?: boolean
 }
 
-function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilityPairs, abilityWinrates, abilityShifts, abilityAghs, simple = false }: DraftReplayProps) {
+function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilityPairs, abilityWinrates, abilityShifts, abilityAghs, draftEval, simple = false }: DraftReplayProps) {
   const [currentPick, setCurrentPick] = useState(0)
   const [pairsMode, setPairsMode] = useState<'all' | 'diffHero'>('all')
+  // Draft eval is absent for every pre-7.41f match, so each consumer must tolerate null
+  const evalByAbility = useMemo(() => {
+    const map = new Map<number, DraftEvalPick>()
+    draftEval?.picks.forEach(p => map.set(p.abilityId, p))
+    return map
+  }, [draftEval])
+
+  const evalByPlayer = useMemo(() => {
+    const map = new Map<number, DraftEvalPick[]>()
+    draftEval?.picks.forEach(p => {
+      const list = map.get(p.steamId)
+      if (list) list.push(p)
+      else map.set(p.steamId, [p])
+    })
+    return map
+  }, [draftEval])
+
+  // Ranked on avg loss so far, so the rank moves with the stepper like the figure beside it
+  const draftRankByPlayer = useMemo(() => {
+    const map = new Map<number, number>()
+    Array.from(evalByPlayer.entries())
+      .map(([steamId, all]) => {
+        const mine = all.filter(p => p.pick <= currentPick)
+        return { steamId, avg: mine.length ? mine.reduce((a, p) => a + p.loss, 0) / mine.length : null }
+      })
+      .filter((r): r is { steamId: number; avg: number } => r.avg !== null)
+      .sort((a, b) => a.avg - b.avg)
+      .forEach((r, i) => map.set(r.steamId, i + 1))
+    return map
+  }, [evalByPlayer, currentPick])
+
+  const [hoveredEvalPick, setHoveredEvalPick] = useState<number | null>(null)
+
   const [aggregateSortColumn, setAggregateSortColumn] = useState<string>('default')
   const [aggregateSortDirection, setAggregateSortDirection] = useState<'asc' | 'desc'>('asc')
 
@@ -1249,6 +1367,28 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
     return ids
   }, [picks, ignoredSpells])
 
+  // The endpoint sends every pair on the patch. Only pairs inside this draft pool can
+  // ever be shown, so narrow once here instead of on every step of the replay.
+  const poolPairs = useMemo(() => {
+    const list: AbilityPairStat[] = []
+    abilityPairs.forEach(pair => {
+      if (pair.numPicks < 10) return
+      if (!allPoolIds.has(pair.a) || !allPoolIds.has(pair.b)) return
+      list.push(pair)
+    })
+    return list
+  }, [abilityPairs, allPoolIds])
+
+  // Same for single abilities: pool only, typed and ranked once
+  const poolAbilities = useMemo(() => {
+    const list: Array<{ id: number; winrate: number; type: 'spell' | 'ultimate' | 'hero' }> = []
+    abilityWinrates.forEach((winrate, id) => {
+      if (!allPoolIds.has(id)) return
+      list.push({ id, winrate, type: getAbilityType(id) })
+    })
+    return list.sort((a, b) => b.winrate - a.winrate)
+  }, [abilityWinrates, allPoolIds])
+
   // Compute best unpicked ability pairs
   const bestAvailablePairs = useMemo(() => {
     const pairs: Array<{
@@ -1259,34 +1399,25 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
       numPicks: number
     }> = []
 
-    // Iterate through all ability pairs that are still in pool (both unpicked)
-    abilityPairs.forEach((pair, key) => {
-      const [aStr, bStr] = key.split('-')
-      const a = parseInt(aStr, 10)
-      const b = parseInt(bStr, 10)
+    poolPairs.forEach(pair => {
+      if (pickedIds.has(pair.a) || pickedIds.has(pair.b)) return
 
-      // Both abilities must be in the pool and unpicked
-      if (!allPoolIds.has(a) || !allPoolIds.has(b)) return
-      if (pickedIds.has(a) || pickedIds.has(b)) return
-      if (pair.numPicks < 10) return // Require minimum picks for relevance
-
-      const wrA = abilityWinrates.get(a) ?? 0.5
-      const wrB = abilityWinrates.get(b) ?? 0.5
+      const wrA = abilityWinrates.get(pair.a) ?? 0.5
+      const wrB = abilityWinrates.get(pair.b) ?? 0.5
       const expected = (wrA + wrB) / 2
-      const synergy = pair.winrate - expected
 
       pairs.push({
-        abilityA: a,
-        abilityB: b,
+        abilityA: pair.a,
+        abilityB: pair.b,
         winrate: pair.winrate,
-        synergy,
+        synergy: pair.winrate - expected,
         numPicks: pair.numPicks,
       })
     })
 
     // Sort by winrate (or synergy for interesting combos)
     return pairs.sort((a, b) => b.winrate - a.winrate).slice(0, 10)
-  }, [abilityPairs, abilityWinrates, allPoolIds, pickedIds])
+  }, [poolPairs, abilityWinrates, pickedIds])
 
   // Compute best unpicked ability pairs from different heroes
   const bestAvailablePairsDiffHeroes = useMemo(() => {
@@ -1305,65 +1436,37 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
       return ability?.ownerHeroId ?? null
     }
 
-    // Iterate through all ability pairs that are still in pool (both unpicked)
-    abilityPairs.forEach((pair, key) => {
-      const [aStr, bStr] = key.split('-')
-      const a = parseInt(aStr, 10)
-      const b = parseInt(bStr, 10)
-
-      // Both abilities must be in the pool and unpicked
-      if (!allPoolIds.has(a) || !allPoolIds.has(b)) return
-      if (pickedIds.has(a) || pickedIds.has(b)) return
-      if (pair.numPicks < 10) return // Require minimum picks for relevance
+    poolPairs.forEach(pair => {
+      if (pickedIds.has(pair.a) || pickedIds.has(pair.b)) return
 
       // Check if abilities are from different heroes
-      const heroA = getHeroIdForAbility(a)
-      const heroB = getHeroIdForAbility(b)
+      const heroA = getHeroIdForAbility(pair.a)
+      const heroB = getHeroIdForAbility(pair.b)
       if (heroA === null || heroB === null) return
       if (heroA === heroB) return // Skip same hero pairs
 
-      const wrA = abilityWinrates.get(a) ?? 0.5
-      const wrB = abilityWinrates.get(b) ?? 0.5
+      const wrA = abilityWinrates.get(pair.a) ?? 0.5
+      const wrB = abilityWinrates.get(pair.b) ?? 0.5
       const expected = (wrA + wrB) / 2
-      const synergy = pair.winrate - expected
 
       pairs.push({
-        abilityA: a,
-        abilityB: b,
+        abilityA: pair.a,
+        abilityB: pair.b,
         winrate: pair.winrate,
-        synergy,
+        synergy: pair.winrate - expected,
         numPicks: pair.numPicks,
       })
     })
 
     // Sort by winrate
     return pairs.sort((a, b) => b.winrate - a.winrate).slice(0, 10)
-  }, [abilityPairs, abilityWinrates, allPoolIds, pickedIds])
+  }, [poolPairs, abilityWinrates, pickedIds])
 
   // Compute best unpicked abilities
-  const bestAvailableAbilities = useMemo(() => {
-    const abilities: Array<{
-      id: number
-      winrate: number
-    }> = []
-
-    abilityWinrates.forEach((winrate, id) => {
-      // Must be in pool and unpicked
-      if (!allPoolIds.has(id)) return
-      if (pickedIds.has(id)) return
-
-      abilities.push({ id, winrate })
-    })
-
-    return abilities.sort((a, b) => b.winrate - a.winrate).slice(0, 10)
-  }, [abilityWinrates, allPoolIds, pickedIds])
-
-  // Get ability type (spell, ultimate, hero)
-  const getAbilityType = (id: number): 'spell' | 'ultimate' | 'hero' => {
-    if (id < 0) return 'hero'
-    const ability = getAbilityById(id)
-    return ability?.isUltimate ? 'ultimate' : 'spell'
-  }
+  const bestAvailableAbilities = useMemo(
+    () => poolAbilities.filter(a => !pickedIds.has(a.id)).slice(0, 10),
+    [poolAbilities, pickedIds]
+  )
 
   // Compute synergy suggestions for a player
   const getPlayerSynergies = (side: 'radiant' | 'dire', playerIndex: number) => {
@@ -1391,24 +1494,19 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
     }> = []
 
     // For each pair where one ability is owned by this player
-    abilityPairs.forEach((pair, key) => {
-      const [aStr, bStr] = key.split('-')
-      const a = parseInt(aStr, 10)
-      const b = parseInt(bStr, 10)
-
+    poolPairs.forEach(pair => {
       let ownedId: number | null = null
       let poolId: number | null = null
 
-      if (playerAbilityIds.has(a) && !pickedIds.has(b) && allPoolIds.has(b)) {
-        ownedId = a
-        poolId = b
-      } else if (playerAbilityIds.has(b) && !pickedIds.has(a) && allPoolIds.has(a)) {
-        ownedId = b
-        poolId = a
+      if (playerAbilityIds.has(pair.a) && !pickedIds.has(pair.b)) {
+        ownedId = pair.a
+        poolId = pair.b
+      } else if (playerAbilityIds.has(pair.b) && !pickedIds.has(pair.a)) {
+        ownedId = pair.b
+        poolId = pair.a
       }
 
       if (!poolId) return
-      if (pair.numPicks < 10) return
 
       // Check if the pool ability is a valid type for this player
       const poolType = getAbilityType(poolId)
@@ -1459,23 +1557,13 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
       heroes: Math.max(0, needed.heroes - picked.heroes),
     }
 
-    const validAbilities: Array<{ id: number; winrate: number }> = []
-
-    abilityWinrates.forEach((winrate, id) => {
-      // Must be in pool and unpicked
-      if (!allPoolIds.has(id)) return
-      if (pickedIds.has(id)) return
-
-      // Check if the ability is a valid type for this player
-      const abilityType = getAbilityType(id)
-      if (abilityType === 'spell' && remaining.spells === 0) return
-      if (abilityType === 'ultimate' && remaining.ultimates === 0) return
-      if (abilityType === 'hero' && remaining.heroes === 0) return
-
-      validAbilities.push({ id, winrate })
+    // poolAbilities is already pool-only and ranked by winrate
+    return poolAbilities.filter(a => {
+      if (pickedIds.has(a.id)) return false
+      if (a.type === 'spell') return remaining.spells > 0
+      if (a.type === 'ultimate') return remaining.ultimates > 0
+      return remaining.heroes > 0
     })
-
-    return validAbilities.sort((a, b) => b.winrate - a.winrate)
   }
 
   // Render ability icon helper
@@ -1597,6 +1685,39 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
   }
 
   // Render player slots
+  // An undrafted slot still reserves the chip, so stepping never changes the row height
+  const renderSlotClass = (abilityId: number | null) => {
+    if (!draftEval) return null
+    const ev = abilityId === null ? undefined : evalByAbility.get(abilityId)
+    return (
+      <span className={`${styles.slotClass} ${ev ? styles[`pc${ev.pickClass}`] : styles.pcNone}`}>
+        {ev?.pickClass ?? ''}
+      </span>
+    )
+  }
+
+  // Average loss so far, sat to the right of the player's five picks
+  const renderPlayerAvgLoss = (side: 'radiant' | 'dire', playerIndex: number) => {
+    if (!draftEval || simple) return null
+    const player = side === 'radiant' ? radiantPlayers[playerIndex] : direPlayers[playerIndex]
+    const mine = (evalByPlayer.get(player.steamId) ?? []).filter(p => p.pick <= currentPick)
+    const avg = mine.length ? mine.reduce((a, p) => a + p.loss, 0) / mine.length : null
+
+    const rank = draftRankByPlayer.get(player.steamId)
+    const rankTone = rank === undefined ? styles.rankMid
+      : rank <= 3 ? styles.rankGood : rank >= 8 ? styles.rankBad : styles.rankMid
+
+    return (
+      <span
+        className={`${styles.playerAvgLoss} ${rankTone}`}
+        title={avg === null ? 'No picks drafted yet' : `Average Loss: ${formatLoss(avg)}% (rank ${rank} of ${draftRankByPlayer.size})`}
+      >
+        <span className={styles.playerAvgLabel}>Loss</span>
+        <span className={styles.playerAvgVal}>{avg === null ? '—' : `${formatLoss(avg)}%`}</span>
+      </span>
+    )
+  }
+
   const renderPlayerSlots = (side: 'radiant' | 'dire', playerIndex: number) => {
     const pickedAbilities = side === 'radiant'
       ? playerPickedAbilities.radiant[playerIndex]
@@ -1622,43 +1743,197 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
         if (isHeroInnate) {
           const hero = getHeroById(Math.abs(pickedAbility.id))
           slots.push(
-            <a key={i} href={`/heroes/${Math.abs(pickedAbility.id)}`} target="_blank" rel="noopener noreferrer" className={`${styles.draftAbilitySlot} ${styles.filledSlot}`} title={hero?.englishName ?? ''}>
-              <img
-                src={heroMiniUrl(hero?.picture ?? '')}
-                alt={hero?.englishName ?? ''}
-                className={styles.draftSlotIcon}
-              />
-            </a>
+            <div key={i} className={styles.draftSlotCell}>
+              <a href={`/heroes/${Math.abs(pickedAbility.id)}`} target="_blank" rel="noopener noreferrer" className={`${styles.draftAbilitySlot} ${styles.filledSlot}`} title={hero?.englishName ?? ''}>
+                <img
+                  src={heroMiniUrl(hero?.picture ?? '')}
+                  alt={hero?.englishName ?? ''}
+                  className={styles.draftSlotIcon}
+                />
+              </a>
+              {renderSlotClass(pickedAbility.id)}
+            </div>
           )
         } else {
           const ability = getAbilityById(pickedAbility.id)
           slots.push(
-            <a key={i} href={`/abilities/${pickedAbility.id}`} target="_blank" rel="noopener noreferrer" className={`${styles.draftAbilitySlot} ${styles.filledSlot}`} title={ability?.englishName ?? ''}>
-              <img
-                src={`https://cdn.datdota.com/images/ability/${ability?.shortName ?? ''}.png`}
-                alt={ability?.englishName ?? ''}
-                className={`${styles.draftSlotIcon} ${ability?.isUltimate ? styles.ultimateIcon : ''}`}
-              />
-            </a>
+            <div key={i} className={styles.draftSlotCell}>
+              <a href={`/abilities/${pickedAbility.id}`} target="_blank" rel="noopener noreferrer" className={`${styles.draftAbilitySlot} ${styles.filledSlot}`} title={ability?.englishName ?? ''}>
+                <img
+                  src={`https://cdn.datdota.com/images/ability/${ability?.shortName ?? ''}.png`}
+                  alt={ability?.englishName ?? ''}
+                  className={`${styles.draftSlotIcon} ${ability?.isUltimate ? styles.ultimateIcon : ''}`}
+                />
+              </a>
+              {renderSlotClass(pickedAbility.id)}
+            </div>
           )
         }
       } else {
         // Render colored letters for what's still needed (hide in simple mode)
         slots.push(
-          <div key={i} className={`${styles.draftAbilitySlot} ${styles.emptySlot}`}>
-            {!simple && (
-              <span className={styles.emptySlotLabel}>
-                {remaining.spells > 0 && <span className={styles.labelS}>S</span>}
-                {remaining.ultimates > 0 && <span className={styles.labelU}>U</span>}
-                {remaining.heroes > 0 && <span className={styles.labelH}>H</span>}
-                {remaining.spells === 0 && remaining.ultimates === 0 && remaining.heroes === 0 && '?'}
-              </span>
-            )}
+          <div key={i} className={styles.draftSlotCell}>
+            <div className={`${styles.draftAbilitySlot} ${styles.emptySlot}`}>
+              {!simple && (
+                <span className={styles.emptySlotLabel}>
+                  {remaining.spells > 0 && <span className={styles.labelS}>S</span>}
+                  {remaining.ultimates > 0 && <span className={styles.labelU}>U</span>}
+                  {remaining.heroes > 0 && <span className={styles.labelH}>H</span>}
+                  {remaining.spells === 0 && remaining.ultimates === 0 && remaining.heroes === 0 && '?'}
+                </span>
+              )}
+            </div>
+            {renderSlotClass(null)}
           </div>
         )
       }
     }
     return slots
+  }
+
+  const renderDraftEvalSection = () => {
+    if (!draftEval || simple) return null
+
+    const taken = draftEval.picks.filter(p => p.pick <= currentPick)
+    const side = (f: 'RADIANT' | 'DIRE') => taken.filter(p => draftEvalFaction(p) === f)
+    const rad = side('RADIANT')
+    const dire = side('DIRE')
+    const avgOf = (xs: DraftEvalPick[]) =>
+      xs.length ? `${formatLoss(xs.reduce((a, p) => a + p.loss, 0) / xs.length)}%` : '—'
+
+    // 50% sits dead centre, so a bar's height is directly comparable to a move in the line.
+    // Every tick and label is derived from yFor/xFor, so none can drift out of step with the plot.
+    const VB_W = 1000, VB_H = 252
+    const X0 = 6, X1 = 994, MID_Y = 126, HALF_Y = 126, SPAN = 35, PER_PT = HALF_Y / SPAN
+    const xFor = (i: number) => X0 + (i * (X1 - X0)) / 50
+    const yFor = (v: number) => MID_Y - ((v * 100 - 50) / SPAN) * HALF_Y
+    const pctX = (i: number) => (xFor(i) / VB_W) * 100
+    const pctY = (v: number) => (yFor(v) / VB_H) * 100
+    const linePts = draftEval.winLine.map((v, i) => `${xFor(i).toFixed(1)},${yFor(v).toFixed(1)}`).join(' ')
+    const yTicks = [80, 65, 50, 35, 20]
+    const halfSlot = (X1 - X0) / 100
+    const hovered = hoveredEvalPick === null || hoveredEvalPick === 0 ? null : draftEval.picks[hoveredEvalPick - 1]
+
+    return (
+      <div className={styles.draftEvalSection}>
+        <div className={`${styles.draftTableContainer} ${styles.draftTotalsTable}`}>
+          <h4 className={styles.draftTableTitle}>Draft Totals</h4>
+          <table className={styles.draftTable}>
+            <thead>
+              <tr>
+                <th>Class</th>
+                <th className={styles.radiantTitle}>Radiant</th>
+                <th className={styles.direTitle}>Dire</th>
+              </tr>
+            </thead>
+            <tbody>
+              {PICK_CLASSES.map(cls => {
+                const r = rad.filter(p => p.pickClass === cls).length
+                const d = dire.filter(p => p.pickClass === cls).length
+                return (
+                  <tr key={cls}>
+                    <td className={styles[`pcText${cls}`]}>{cls}</td>
+                    <td className={`${styles.draftTotalsNum} ${r ? '' : styles.pcTextNone}`}>{r}</td>
+                    <td className={`${styles.draftTotalsNum} ${d ? '' : styles.pcTextNone}`}>{d}</td>
+                  </tr>
+                )
+              })}
+              <tr className={styles.draftTotalsSummary}>
+                <td>Picks</td>
+                <td className={styles.draftTotalsNum}>{rad.length}</td>
+                <td className={styles.draftTotalsNum}>{dire.length}</td>
+              </tr>
+              <tr className={styles.draftTotalsSummary}>
+                <td>Avg lost</td>
+                <td className={styles.draftTotalsNum}>{avgOf(rad)}</td>
+                <td className={styles.draftTotalsNum}>{avgOf(dire)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div className={`${styles.draftTableContainer} ${styles.draftWinProbPanel}`}>
+          <div className={styles.draftWinProbHeader}>
+            <h4 className={styles.draftTableTitle}>Win Probability</h4>
+            <span className={styles.draftWinProbNote}>
+              Radiant · swing{' '}
+              <span className={draftEval.swing >= 0 ? styles.swingUp : styles.swingDown}>
+                {draftEval.swing >= 0 ? '+' : ''}{formatLoss(draftEval.swing)}%
+              </span>
+              {' '}· {formatLoss(draftEval.winStart)}% → {formatLoss(draftEval.win)}%
+            </span>
+            <span className={styles.draftWinProbKey}>
+              bars: win% given up per pick — <span className={styles.radiantTitle}>Radiant up</span> / <span className={styles.direTitle}>Dire down</span>
+            </span>
+          </div>
+          <div className={styles.draftWinProbPlot}>
+            <div className={styles.chartYAxis}>
+              {yTicks.map(t => (
+                <span key={t} className={t === 50 ? styles.chartYMid : undefined} style={{ top: `${pctY(t / 100)}%` }}>{t}%</span>
+              ))}
+            </div>
+            <div className={styles.chartArea} onMouseLeave={() => setHoveredEvalPick(null)}>
+              <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className={styles.draftWinProbChart} role="img" aria-label={`Radiant win probability across the draft, from ${formatLoss(draftEval.winStart)} percent to ${formatLoss(draftEval.win)} percent. Bars on the even-odds line show the win probability each pick gave up, Radiant above and Dire below.`}>
+                {[0, 1, 2, 3, 4].map(k => (
+                  <rect key={k} x={xFor(k * 10)} y={0} width={xFor((k + 1) * 10) - xFor(k * 10)} height={MID_Y * 2}
+                    className={k % 2 ? styles.phaseBandB : styles.phaseBandA} />
+                ))}
+                {draftEval.picks.map(p => {
+                  const h = Math.max(0.8, p.loss * 100 * PER_PT)
+                  const isRad = draftEvalFaction(p) === 'RADIANT'
+                  return (
+                    <rect key={p.pick} x={xFor(p.pick) - 5.5} y={isRad ? MID_Y - h : MID_Y} width={11} height={h}
+                      className={isRad ? styles.lossBarRadiant : styles.lossBarDire} />
+                  )
+                })}
+                {yTicks.filter(t => t !== 50).map(t => (
+                  <line key={t} x1={X0} y1={yFor(t / 100)} x2={X1} y2={yFor(t / 100)} className={styles.chartGrid} vectorEffect="non-scaling-stroke" />
+                ))}
+                <line x1={X0} y1={MID_Y} x2={X1} y2={MID_Y} className={styles.chartMidline} vectorEffect="non-scaling-stroke" />
+                <polyline fill="none" points={linePts} className={styles.chartLine} vectorEffect="non-scaling-stroke" />
+                <line x1={xFor(currentPick)} y1={0} x2={xFor(currentPick)} y2={MID_Y * 2} className={styles.chartCursor} vectorEffect="non-scaling-stroke" />
+                <circle cx={xFor(currentPick)} cy={yFor(draftEval.winLine[currentPick])} r={3.5} className={styles.chartCursorDot} />
+                {draftEval.winLine.map((_, i) => (
+                  <rect key={i} x={xFor(i) - halfSlot} y={0} width={halfSlot * 2} height={MID_Y * 2}
+                    className={styles.chartHotspot} onMouseEnter={() => setHoveredEvalPick(i)} />
+                ))}
+              </svg>
+
+              {hoveredEvalPick !== null && (
+                <div
+                  className={styles.chartTip}
+                  style={{
+                    left: `${Math.min(88, Math.max(12, pctX(hoveredEvalPick)))}%`,
+                    top: `${pctY(draftEval.winLine[hoveredEvalPick])}%`,
+                  }}
+                >
+                  {hovered ? (
+                    <>
+                      <span className={styles.chartTipHead}>
+                        <span className={styles.chartTipNum}>#{hovered.pick}</span>
+                        {abilityOrHeroName(hovered.abilityId)}
+                      </span>
+                      <span className={styles.chartTipRow}>
+                        <span className={styles[`pcText${hovered.pickClass}`]}>{hovered.pickClass} {formatLoss(hovered.loss)}%</span>
+                        <span className={styles.chartTipWin}>{formatLoss(hovered.win)}%</span>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className={styles.chartTipHead}>Before the draft</span>
+                      <span className={styles.chartTipRow}>
+                        <span className={styles.chartTipNum}>from the pool alone</span>
+                        <span className={styles.chartTipWin}>{formatLoss(draftEval.winStart)}%</span>
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   // Compute most contended abilities across all players
@@ -1687,7 +1962,7 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
       .sort((a, b) => b[1] - a[1])
       .slice(0, 8)
       .map(([id, count]) => ({ id, count }))
-  }, [pickedIds, allPoolIds, abilityPairs, abilityWinrates, playerPickedAbilities])
+  }, [pickedIds, poolPairs, poolAbilities, abilityWinrates, playerPickedAbilities])
 
   // Compute role analysis data for each player
   const roleAnalysis = useMemo(() => {
@@ -1861,7 +2136,6 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
       <div className={styles.draftThreePanel}>
         {/* Left Panel - Radiant Players (ordered by first pick) */}
         <div className={styles.draftPlayersPanel}>
-          <h4 className={`${styles.draftPanelTitle} ${styles.radiantTitle}`}>Radiant</h4>
           {radiantDraftOrder.map((playerIdx, displayIdx) => {
             const isPicking = pickingInfo?.team === 'radiant' && pickingInfo.playerPos === displayIdx
             return (
@@ -1869,7 +2143,9 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
                 <span className={`${styles.playerNumber} ${styles.radiantNum}`}>{displayIdx + 1}</span>
                 <div className={styles.playerDraftContent}>
                   <div className={styles.playerDraftSlots}>
+                    {draftEval && !simple && <span className={styles.playerAvgSpacer} />}
                     {renderPlayerSlots('radiant', playerIdx)}
+                    {renderPlayerAvgLoss('radiant', playerIdx)}
                   </div>
                   {!simple && renderPlayerSuggestions('radiant', playerIdx)}
                 </div>
@@ -2052,14 +2328,15 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
 
         {/* Right Panel - Dire Players (ordered by first pick) */}
         <div className={styles.draftPlayersPanel}>
-          <h4 className={`${styles.draftPanelTitle} ${styles.direTitle}`}>Dire</h4>
           {direDraftOrder.map((playerIdx, displayIdx) => {
             const isPicking = pickingInfo?.team === 'dire' && pickingInfo.playerPos === displayIdx
             return (
               <div key={playerIdx} className={`${styles.playerDraftRow} ${styles.dire} ${isPicking ? styles.picking : ''}`}>
                 <div className={styles.playerDraftContent}>
                   <div className={styles.playerDraftSlots}>
+                    {draftEval && !simple && <span className={styles.playerAvgSpacer} />}
                     {renderPlayerSlots('dire', playerIdx)}
+                    {renderPlayerAvgLoss('dire', playerIdx)}
                   </div>
                   {!simple && renderPlayerSuggestions('dire', playerIdx)}
                 </div>
@@ -2069,6 +2346,8 @@ function DraftReplay({ picks, ignoredSpells, radiantPlayers, direPlayers, abilit
           })}
         </div>
       </div>
+
+      {renderDraftEvalSection()}
 
       {/* Dynamic Tables Section */}
       {!simple && <div className={styles.draftDynamicSection}>
